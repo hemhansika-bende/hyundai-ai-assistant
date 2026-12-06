@@ -1,0 +1,49 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+backend/.env
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+backend/.venv/
+
+# Frontend
+node_modules/
+dist/
+frontend/node_modules/
+frontend/dist/
+
+# Uploaded files and vector database
+uploads/
+backend/uploads/
+chroma_data/
+backend/chroma_data/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# System files
+.DS_Store
+
+# Logs
+*.log
+
+# Backup folder
+frontend_backup/
+
+# Old code backups
+*.backup
+*.precompare
+
+# Unused root-level Node files
+/package.json
+/package-lock.json
