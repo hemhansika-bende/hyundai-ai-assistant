@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: autonova-frontend
+name: hyundai-ai-assistant-1
     runtime: static
     buildCommand: cd frontend && npm install && npm run build
     staticPublishPath: frontend/dist
