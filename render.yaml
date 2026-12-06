@@ -1,6 +1,6 @@
-ervices:
+services:
   - type: web
-name: hyundai-ai-assistant-1
+    name: hyundai-ai-assistant-1
     runtime: static
     buildCommand: cd frontend && npm install && npm run build
     staticPublishPath: frontend/dist
