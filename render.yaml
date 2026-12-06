@@ -1,4 +1,4 @@
-services:
+ervices:
   - type: web
 name: hyundai-ai-assistant-1
     runtime: static
