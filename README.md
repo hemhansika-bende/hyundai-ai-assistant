@@ -1,6 +1,9 @@
 # Hyundai Automotive AI Assistant
 RAG app: FastAPI + PostgreSQL + ChromaDB + Sentence Transformers + Gemini; React + TypeScript + Tailwind frontend.
 
+## Live Demo
+https://hyundai-ai-assistant-1-97cn.onrender.com
+
 ## Backend
     cd backend && python -m venv .venv && source .venv/bin/activate
     pip install -r requirements.txt
