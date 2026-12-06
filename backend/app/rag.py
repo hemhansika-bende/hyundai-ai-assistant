@@ -2,41 +2,101 @@
 import os
 import json
 import re
-import fitz
+import math
+import hashlib
 import httpx
+import fitz
 import chromadb
 
-from functools import lru_cache
 from collections import defaultdict
 
 from .config import settings
 
 
 # ============================================================
-# EMBEDDINGS AND VECTOR DATABASE
+# LIGHTWEIGHT EMBEDDINGS AND VECTOR DATABASE
 # ============================================================
 
-@lru_cache(maxsize=1)
-def _embedder():
-    from sentence_transformers import SentenceTransformer
-    return SentenceTransformer(settings.embedding_model)
+EMBEDDING_DIMENSIONS = 384
 
 
-@lru_cache(maxsize=1)
 def _collection():
-    client = chromadb.PersistentClient(path=settings.chroma_dir)
+    """
+    Create or retrieve a ChromaDB collection.
+
+    A new collection name is used because the old collection
+    contains SentenceTransformer embeddings. Mixing different
+    embedding formats would produce incorrect search results.
+    """
+    client = chromadb.PersistentClient(
+        path=settings.chroma_dir
+    )
 
     return client.get_or_create_collection(
-        "brochures",
+        "brochures_lightweight",
         metadata={"hnsw:space": "cosine"}
     )
 
 
 def _embed(texts):
-    return _embedder().encode(
-        texts,
-        normalize_embeddings=True
-    ).tolist()
+    """
+    Generate lightweight deterministic text embeddings.
+
+    Uses hashed words and adjacent word pairs.
+    Does not require PyTorch, CUDA or downloaded models.
+    """
+
+    embeddings = []
+
+    for text in texts:
+
+        tokens = re.findall(
+            r"[a-z0-9]+",
+            str(text).lower()
+        )
+
+        features = tokens + [
+            tokens[i] + "_" + tokens[i + 1]
+            for i in range(len(tokens) - 1)
+        ]
+
+        vector = [0.0] * EMBEDDING_DIMENSIONS
+
+        for feature in features:
+
+            digest = hashlib.blake2b(
+                feature.encode("utf-8"),
+                digest_size=8
+            ).digest()
+
+            number = int.from_bytes(
+                digest,
+                "big"
+            )
+
+            index = number % EMBEDDING_DIMENSIONS
+
+            sign = (
+                1.0
+                if (number >> 8) & 1
+                else -1.0
+            )
+
+            vector[index] += sign
+
+        magnitude = math.sqrt(
+            sum(value * value for value in vector)
+        )
+
+        if magnitude > 0:
+            vector = [
+                value / magnitude
+                for value in vector
+            ]
+
+        embeddings.append(vector)
+
+    return embeddings
 
 
 # ============================================================
@@ -104,8 +164,12 @@ def chunk_text(text: str, size=900, overlap=150):
 
 
 def normalise(value):
+
     return " ".join(
-        re.findall(r"[a-z0-9]+", str(value).lower())
+        re.findall(
+            r"[a-z0-9]+",
+            str(value).lower()
+        )
     )
 
 
@@ -124,13 +188,20 @@ def ingest_pdf(
     documents = []
     metadata = []
 
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"Uploaded PDF not found: {path}"
+        )
+
     with fitz.open(path) as pdf:
 
         for page_number, page in enumerate(pdf, start=1):
 
             page_text = page.get_text("text")
 
-            for index, chunk in enumerate(chunk_text(page_text)):
+            for index, chunk in enumerate(
+                chunk_text(page_text)
+            ):
 
                 ids.append(
                     f"{doc_id}-{page_number}-{index}"
@@ -139,10 +210,10 @@ def ingest_pdf(
                 documents.append(chunk)
 
                 metadata.append({
-                    "doc_id": doc_id,
-                    "user_id": user_id,
+                    "doc_id": int(doc_id),
+                    "user_id": int(user_id),
                     "filename": filename,
-                    "page": page_number
+                    "page": int(page_number)
                 })
 
     if not documents:
@@ -153,18 +224,24 @@ def ingest_pdf(
 
     collection = _collection()
 
+    # Remove previously indexed chunks for this document.
     collection.delete(
-        where={"doc_id": doc_id}
+        where={"doc_id": int(doc_id)}
     )
 
-    for start in range(0, len(documents), 64):
+    # Index in small batches to limit memory usage.
+    batch_size = 32
 
-        batch = documents[start:start + 64]
+    for start in range(0, len(documents), batch_size):
+
+        end = start + batch_size
+
+        batch = documents[start:end]
 
         collection.upsert(
-            ids=ids[start:start + 64],
+            ids=ids[start:end],
             documents=batch,
-            metadatas=metadata[start:start + 64],
+            metadatas=metadata[start:end],
             embeddings=_embed(batch)
         )
 
@@ -174,7 +251,7 @@ def ingest_pdf(
 def delete_doc_vectors(doc_id: int):
 
     _collection().delete(
-        where={"doc_id": doc_id}
+        where={"doc_id": int(doc_id)}
     )
 
 
@@ -233,7 +310,11 @@ def _vehicle_terms(vehicle):
     ]
 
 
-def _find_vehicle_documents(vehicle, documents, metadatas):
+def _find_vehicle_documents(
+    vehicle,
+    documents,
+    metadatas
+):
 
     terms = _vehicle_terms(vehicle)
 
@@ -257,18 +338,21 @@ def _find_vehicle_documents(vehicle, documents, metadatas):
             normalise(text or "").split()
         )
 
-        if all(term in filename_tokens for term in terms):
+        if all(
+            term in filename_tokens
+            for term in terms
+        ):
             filename_matches.add(doc_id)
 
-        if all(term in content_tokens for term in terms):
+        if all(
+            term in content_tokens
+            for term in terms
+        ):
             content_matches.add(doc_id)
 
-    # Prefer matching the actual brochure filename.
     if filename_matches:
         return filename_matches
 
-    # Fall back to document text when filenames
-    # do not contain the vehicle name.
     return content_matches
 
 
@@ -276,7 +360,11 @@ def _find_vehicle_documents(vehicle, documents, metadatas):
 # MULTI-DOCUMENT RETRIEVAL
 # ============================================================
 
-def retrieve(user_id: int, query: str, k=8):
+def retrieve(
+    user_id: int,
+    query: str,
+    k=8
+):
 
     collection = _collection()
 
@@ -300,7 +388,9 @@ def retrieve(user_id: int, query: str, k=8):
         query + " engine safety comfort technology specifications"
     )
 
-    query_variants = list(dict.fromkeys(query_variants))
+    query_variants = list(
+        dict.fromkeys(query_variants)
+    )
 
     results_by_id = {}
 
@@ -314,7 +404,7 @@ def retrieve(user_id: int, query: str, k=8):
         response = collection.query(
             query_embeddings=_embed([search_query]),
             n_results=search_count,
-            where={"user_id": user_id},
+            where={"user_id": int(user_id)},
             include=[
                 "documents",
                 "metadatas",
@@ -356,11 +446,17 @@ def retrieve(user_id: int, query: str, k=8):
     filename_counts = defaultdict(int)
 
     filenames = {
-        item.get("filename", "Uploaded brochure")
+        item.get(
+            "filename",
+            "Uploaded brochure"
+        )
         for item in results
     }
 
-    document_count = max(1, len(filenames))
+    document_count = max(
+        1,
+        len(filenames)
+    )
 
     max_per_document = max(
         2,
@@ -378,6 +474,7 @@ def retrieve(user_id: int, query: str, k=8):
             continue
 
         selected.append(item)
+
         filename_counts[filename] += 1
 
         if len(selected) >= k:
@@ -390,9 +487,15 @@ def retrieve(user_id: int, query: str, k=8):
 # GROQ AI GENERATION
 # ============================================================
 
-def generate(prompt: str, system: str) -> str:
+def generate(
+    prompt: str,
+    system: str
+) -> str:
 
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    api_key = os.getenv(
+        "GROQ_API_KEY",
+        ""
+    ).strip()
 
     model = os.getenv(
         "GROQ_MODEL",
@@ -401,10 +504,13 @@ def generate(prompt: str, system: str) -> str:
 
     if not api_key:
         raise RuntimeError(
-            "GROQ_API_KEY is not configured in backend/.env"
+            "GROQ_API_KEY is not configured."
         )
 
-    url = "https://api.groq.com/openai/v1/chat/completions"
+    url = (
+        "https://api.groq.com/openai/v1/"
+        "chat/completions"
+    )
 
     body = {
         "model": model,
@@ -433,6 +539,7 @@ def generate(prompt: str, system: str) -> str:
     )
 
     if response.status_code >= 400:
+
         raise RuntimeError(
             f"Groq API error ({response.status_code}): "
             f"{response.text[:1000]}"
@@ -443,14 +550,22 @@ def generate(prompt: str, system: str) -> str:
     choices = data.get("choices", [])
 
     if not choices:
-        raise RuntimeError("Groq returned no answer.")
+        raise RuntimeError(
+            "Groq returned no answer."
+        )
 
     answer = choices[0].get(
-        "message", {}
+        "message",
+        {}
     ).get("content", "")
 
-    if not isinstance(answer, str) or not answer.strip():
-        raise RuntimeError("Groq returned an empty response.")
+    if (
+        not isinstance(answer, str)
+        or not answer.strip()
+    ):
+        raise RuntimeError(
+            "Groq returned an empty response."
+        )
 
     return answer.strip()
 
@@ -483,7 +598,11 @@ STRICT RULES:
 """
 
 
-def answer(user_id: int, question: str, history: list[dict]):
+def answer(
+    user_id: int,
+    question: str,
+    history: list[dict]
+):
 
     hits = retrieve(
         user_id,
@@ -492,6 +611,7 @@ def answer(user_id: int, question: str, history: list[dict]):
     )
 
     if not hits:
+
         return (
             "I couldn't find matching information in your "
             "uploaded Hyundai brochures. Please upload and "
@@ -502,14 +622,12 @@ def answer(user_id: int, question: str, history: list[dict]):
 
     missing_vehicles = []
 
-    # Verify vehicle brochure availability independently
-    # of semantic search results.
     if vehicles:
 
         collection = _collection()
 
         all_data = collection.get(
-            where={"user_id": user_id},
+            where={"user_id": int(user_id)},
             include=[
                 "documents",
                 "metadatas"
@@ -534,8 +652,6 @@ def answer(user_id: int, question: str, history: list[dict]):
             else:
                 missing_vehicles.append(vehicle)
 
-        # Never answer a vehicle-specific question using
-        # another vehicle's brochure.
         hits = [
             hit for hit in hits
             if hit.get("doc_id") in available_doc_ids
@@ -544,6 +660,7 @@ def answer(user_id: int, question: str, history: list[dict]):
         if not hits:
 
             if missing_vehicles:
+
                 return (
                     "Not found in the uploaded brochures.\n\n"
                     "No processed brochure was found for: "
@@ -576,7 +693,7 @@ SOURCE: {filename}
 PAGE: {page}
 
 BROCHURE CONTENT:
-{hit.get("text", "")}
+{hit.get('text', '')}
 """
         )
 
@@ -732,6 +849,7 @@ def _extract_category_evidence(
     ):
 
         text = text or ""
+
         normalized_text = normalise(text)
 
         score = sum(
@@ -787,9 +905,14 @@ def _fallback_evidence(evidence):
 # VEHICLE COMPARISON
 # ============================================================
 
-def compare(user_id: int, a: str, b: str):
+def compare(
+    user_id: int,
+    a: str,
+    b: str
+):
 
     if normalise(a) == normalise(b):
+
         raise ValueError(
             "Please enter two different vehicle names."
         )
@@ -797,7 +920,7 @@ def compare(user_id: int, a: str, b: str):
     collection = _collection()
 
     data = collection.get(
-        where={"user_id": user_id},
+        where={"user_id": int(user_id)},
         include=[
             "documents",
             "metadatas"
@@ -808,6 +931,7 @@ def compare(user_id: int, a: str, b: str):
     all_metadata = data.get("metadatas") or []
 
     if not all_texts:
+
         return {
             "rows": [],
             "summary": (
@@ -839,12 +963,14 @@ def compare(user_id: int, a: str, b: str):
         ):
 
             if metadata.get("doc_id") in doc_ids:
+
                 selected_texts.append(text or "")
                 selected_metadata.append(metadata)
 
         return selected_texts, selected_metadata
 
     texts_a, metadata_a = select_vehicle_data(doc_ids_a)
+
     texts_b, metadata_b = select_vehicle_data(doc_ids_b)
 
     rows = []
@@ -982,15 +1108,21 @@ Rules:
                         value_a = generated_row.get("a")
                         value_b = generated_row.get("b")
 
-                        if isinstance(value_a, str) and value_a.strip():
+                        if (
+                            isinstance(value_a, str)
+                            and value_a.strip()
+                        ):
                             row["a"] = value_a
 
-                        if isinstance(value_b, str) and value_b.strip():
+                        if (
+                            isinstance(value_b, str)
+                            and value_b.strip()
+                        ):
                             row["b"] = value_b
 
         except Exception:
-            # Keep the original brochure evidence
-            # if AI generation or JSON parsing fails.
+            # Keep original brochure evidence if AI
+            # generation or JSON parsing fails.
             pass
 
     missing = []
